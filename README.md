@@ -49,12 +49,36 @@ Visual Geometry Grounded Transformer (VGGT, CVPR 2025) is a feed-forward neural 
 
 ## Quick Start
 
-First, clone this repository to your local machine, and install the dependencies (torch, torchvision, numpy, Pillow, and huggingface_hub). 
+First, clone this repository to your local machine, and install the dependencies (torch, torchvision, numpy, Pillow, and huggingface_hub). We suggest to use pixi orconda to manage your environment
 
+
+### pixi installation 
+1. install pixi 
+```bash
+curl -fsSL https://pixi.sh/install.sh | bash
+exec $SHELL
+```
+
+or `conda install -c conda-forge pixi`
+
+2. config your env
+```bash
+# Core env
+pixi install
+pixi shell
+# Demo env (adds the `[project.optional-dependencies].demo` set)
+pixi install -e demo
+pixi shell -e demo
+```
+
+#### conda / mamba env (Python 3.10+)
 ```bash
 git clone git@github.com:facebookresearch/vggt.git 
+conda create -n vggt python=3.10 -y
+conda activate vggt
 cd vggt
 pip install -r requirements.txt
+pip install -r requirements_demo.txt
 ```
 
 Alternatively, you can install VGGT as a package (<a href="docs/package.md">click here</a> for details).
