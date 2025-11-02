@@ -25,6 +25,7 @@ def predictions_to_glb(
     mask_sky=False,
     target_dir=None,
     prediction_mode="Predicted Pointmap",
+    orientation_fix: str = None,
 ) -> trimesh.Scene:
     """
     Converts VGGT predictions to a 3D scene represented as a GLB file.
@@ -211,6 +212,12 @@ def predictions_to_glb(
     # Align scene to the observation of the first camera
     scene_3d = apply_scene_alignment(scene_3d, extrinsics_matrices)
 
+    # Apply optional orientation correction (useful for inverted wrist cameras)
+    if orientation_fix is not None:
+        orient_transform = get_orientation_transform(orientation_fix)
+        if orient_transform is not None:
+            scene_3d.apply_transform(orient_transform)
+
     print("GLB Scene built")
     return scene_3d
 
@@ -282,6 +289,37 @@ def apply_scene_alignment(scene_3d: trimesh.Scene, extrinsics_matrices: np.ndarr
     initial_transformation = np.linalg.inv(extrinsics_matrices[0]) @ opengl_conversion_matrix @ align_rotation
     scene_3d.apply_transform(initial_transformation)
     return scene_3d
+
+
+def get_orientation_transform(orientation_fix: str) -> np.ndarray:
+    """
+    Return a 4x4 transform that fixes common mounting inversions.
+
+    orientation_fix options:
+      - "roll_180": rotate 180 deg around Z (camera upside-down)
+      - "pitch_180": rotate 180 deg around X
+      - "yaw_180": rotate 180 deg around Y
+      - "xz_swap": swap X and Z axes (compose a rotation)
+
+    Returns None for unknown options.
+    """
+    orientation_fix = (orientation_fix or "").lower()
+    T = np.eye(4)
+    if orientation_fix == "roll_180":
+        T[:3, :3] = Rotation.from_euler("z", 180, degrees=True).as_matrix()
+        return T
+    if orientation_fix == "pitch_180":
+        T[:3, :3] = Rotation.from_euler("x", 180, degrees=True).as_matrix()
+        return T
+    if orientation_fix == "yaw_180":
+        T[:3, :3] = Rotation.from_euler("y", 180, degrees=True).as_matrix()
+        return T
+    if orientation_fix == "xz_swap":
+        # 90 deg about y, then 90 deg about -x -> example axis swap
+        R = Rotation.from_euler("y", 90, degrees=True) * Rotation.from_euler("x", -90, degrees=True)
+        T[:3, :3] = R.as_matrix()
+        return T
+    return None
 
 
 def get_opengl_conversion_matrix() -> np.ndarray:
