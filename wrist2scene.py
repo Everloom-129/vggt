@@ -11,6 +11,10 @@ import os
 import glob
 from typing import List, Optional
 
+import sys
+import imageio.v2 as imageio
+from datetime import datetime
+
 import numpy as np
 import torch
 
@@ -20,11 +24,12 @@ from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 from vggt.utils.geometry import unproject_depth_map_to_point_map
 from visual_util import predictions_to_glb
 
-
 DEFAULT_DATA_ROOT = (
-    "/mnt/sda/edward/projects/aawr/data/online_data/complex/AAWR_0520/"
-    "success/{date}/{time_frame}/recordings/frames/hand_camera/*.jpg"
+    # "/mnt/sda/edward/projects/aawr/data/online_data/complex/AAWR_0520/"
+    # "success/{date}/{time_frame}/recordings/frames/hand_camera/*.jpg"
 
+    "/mnt/sda/edward/projects/aawr/data/offline_data/complex/data_hard_pineapple_clean/"
+    "success/{date}/{time_frame}/recordings/frames/hand_camera/*.jpg"
     # "/mnt/sda/edward/projects/aawr/data/offline_data/shelf_cabinet/"
     # "data_dual_pineapple_1030/success/{date}/{time_frame}/recordings/frames/hand_camera/*.jpg"
 )
@@ -38,8 +43,8 @@ def build_glob_from_date_time(date: str, time_frame: str, template: str = DEFAUL
 # Simple configuration area
 # -------------------------
 # Either set DIRECT_GLOB to a frames glob, or set DATE/TIME_FRAME.
-DATE = "2025-05-21"
-TIME_FRAME = f"{DATE}_20-42-23"
+DATE = "2025-05-19"
+TIME_FRAME = f"{DATE}_17-00-59"
 DIRECT_GLOB: Optional[str] = None  # e.g., 
 # DIRECT_GLOB = "/mnt/sda/.../recordings/frames/hand_camera/*.jpg"
 
@@ -57,7 +62,7 @@ MASK_WHITE_BG = False
 PREDICTION_MODE = "Depthmap and Camera Branch"  # or "Pointmap Branch"
 # If wrist camera is mounted upside-down, set to "roll_180"
 ORIENTATION_FIX = "pitch_180"  # options: None, "roll_180", "pitch_180", "yaw_180", "xz_swap"
-
+FPS = 2
 
 def collect_images(path_glob: str, max_frames: Optional[int] = None, step: int = 1) -> List[str]:
     image_paths = sorted(glob.glob(path_glob))
@@ -155,42 +160,46 @@ def export_cumulative_glbs(
             orientation_fix=ORIENTATION_FIX,
         )
 
-        out_path = os.path.join(out_dir, f"{ORIENTATION_FIX}_{prefix}_{frame_idx}.glb")
-        scene.export(file_obj=out_path)
-        print(f"Saved: {out_path}")
+        glb_path = os.path.join(out_dir, f"{ORIENTATION_FIX}_{prefix}_{frame_idx}.glb")
+        scene.export(file_obj=glb_path)
+
+        scene.camera.resolution = (1280, 720)
+        png = scene.save_image(resolution=scene.camera.resolution, visible=True)
+        png_path = os.path.join(out_dir, f"{ORIENTATION_FIX}_{prefix}_{frame_idx}.png")
+        with open(png_path, "wb") as f:
+            f.write(png)
+
+        print(f"Saved: {out_dir} for {ORIENTATION_FIX}_{prefix}_{frame_idx}")
 
         del preds
         if device == "cuda":
             torch.cuda.empty_cache()
 
+def export_vggt_video(input_dir: str, out_dir: str, prefix: str = "wrist_vggt_video", fps: int = 1) -> None:
+    png_paths = sorted(glob.glob(os.path.join(input_dir, "*.png")))
+    print(png_paths)
+    print(f"Found {len(png_paths)} PNG files")
+    video_path = os.path.join(out_dir, f"VGGT_{prefix}_{fps}fps.mp4")
+    breakpoint()
+    with imageio.get_writer(video_path, format="FFMPEG", fps=fps) as writer:
+        for png_path in png_paths:
+            image = imageio.imread(png_path)
+            writer.append_data(image)
 
-def main():
-    if DIRECT_GLOB:
-        path_glob = DIRECT_GLOB
-    else:
-        if not DATE or not TIME_FRAME:
-            raise ValueError("Set DIRECT_GLOB or both DATE and TIME_FRAME in the config section.")
-        path_glob = build_glob_from_date_time(DATE, TIME_FRAME)
+    print(f"Saved: {video_path} with {fps} FPS")
 
+def run_vggt_single_episode(model, path_glob: str, full_traj_path: str):
     image_paths = collect_images(path_glob, max_frames=MAX_FRAMES, step=STEP)
     if len(image_paths) == 0:
         raise ValueError(f"No images found for glob: {path_glob}")
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Using device: {device}")
-    model = load_model(device)
-
-    if OUT_DIR:
-        out_dir = OUT_DIR
-    else:
-        # default next to the frames folder
-        folder = os.path.dirname(image_paths[0])
-        out_dir = os.path.join(folder, f"{PREFIX}_glb")
+ 
+    folder = os.path.dirname(image_paths[0])
+    glb_dir = os.path.join(full_traj_path, f"{PREFIX}_vggt")
 
     export_cumulative_glbs(
         image_paths=image_paths,
         model=model,
-        out_dir=out_dir,
+        out_dir=glb_dir,
         prefix=PREFIX,
         device=device,
         conf_thres=CONF_THRES,
@@ -201,6 +210,42 @@ def main():
         frame_step=FRAME_STEP,
     )
 
+    export_vggt_video(input_dir=glb_dir, out_dir=full_traj_path, prefix=PREFIX, fps=FPS)
+
+
 
 if __name__ == "__main__":
-    main()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Using device: {device}")
+    model = load_model(device)
+
+    # if DIRECT_GLOB:
+    #     path_glob = DIRECT_GLOB
+    # else:
+    #     if not DATE or not TIME_FRAME:
+    #         raise ValueError("Set DIRECT_GLOB or both DATE and TIME_FRAME in the config section.")
+    #     path_glob = build_glob_from_date_time(DATE, TIME_FRAME)
+
+    # run_vggt_single_episode(path_glob)
+
+    DATA_DIRS = ["success", "failure"]
+    # take in command line argument as TRAJ_ROOT
+    TRAJ_ROOT = sys.argv[1]
+
+    for data_dir in DATA_DIRS:
+        # traverse the subfolders in traj_dir/data_dirVGGT: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+        for traj_dir_date in os.listdir(os.path.join(TRAJ_ROOT, data_dir)):
+            if os.path.isdir(os.path.join(TRAJ_ROOT, data_dir, traj_dir_date)):
+                for sub_traj_dir in os.listdir(os.path.join(TRAJ_ROOT, data_dir, traj_dir_date)):
+                    full_traj_path = os.path.join(TRAJ_ROOT, data_dir, traj_dir_date, sub_traj_dir)
+                    if os.path.isdir(full_traj_path):
+                        if os.path.exists(os.path.join(full_traj_path, "vggt_done.md")):
+                            continue
+                        path_glob = os.path.join(full_traj_path, "recordings/frames/hand_camera/*.jpg")
+
+                        print("=running vggt for single episode=")
+                        run_vggt_single_episode(model, path_glob, full_traj_path)
+
+                        with open(os.path.join(full_traj_path, "vggt_done.md"), "w") as f:
+                            f.write(f"VGGT: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+                            f.write(f"FPS: {FPS}, ORIENTATION_FIX: {ORIENTATION_FIX}")
