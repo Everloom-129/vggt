@@ -9,14 +9,17 @@
 
 import os
 import glob
+import re
 from typing import List, Optional
 
 import sys
-import imageio.v2 as imageio
 from datetime import datetime
+from tqdm import tqdm
 
+import imageio.v2 as imageio
 import numpy as np
 import torch
+import trimesh
 
 from vggt.models.vggt import VGGT
 from vggt.utils.load_fn import load_and_preprocess_images
@@ -28,10 +31,10 @@ DEFAULT_DATA_ROOT = (
     # "/mnt/sda/edward/projects/aawr/data/online_data/complex/AAWR_0520/"
     # "success/{date}/{time_frame}/recordings/frames/hand_camera/*.jpg"
 
-    "/mnt/sda/edward/projects/aawr/data/offline_data/complex/data_hard_pineapple_clean/"
-    "success/{date}/{time_frame}/recordings/frames/hand_camera/*.jpg"
-    # "/mnt/sda/edward/projects/aawr/data/offline_data/shelf_cabinet/"
-    # "data_dual_pineapple_1030/success/{date}/{time_frame}/recordings/frames/hand_camera/*.jpg"
+    # "/mnt/sda/edward/projects/aawr/data/offline_data/complex/data_hard_pineapple_clean/"
+    # "success/{date}/{time_frame}/recordings/frames/hand_camera/*.jpg"
+    "/mnt/sda/edward/projects/aawr/data/offline_data/shelf_cabinet/"
+    "data_dual_pineapple_1030/success/{date}/{time_frame}/recordings/frames/hand_camera/*.jpg"
 )
 
 
@@ -43,10 +46,8 @@ def build_glob_from_date_time(date: str, time_frame: str, template: str = DEFAUL
 # Simple configuration area
 # -------------------------
 # Either set DIRECT_GLOB to a frames glob, or set DATE/TIME_FRAME.
-DATE = "2025-05-19"
-TIME_FRAME = f"{DATE}_17-00-59"
-DIRECT_GLOB: Optional[str] = None  # e.g., 
-# DIRECT_GLOB = "/mnt/sda/.../recordings/frames/hand_camera/*.jpg"
+DATE = "2025-10-30"
+TIME_FRAME = f"{DATE}_19-57-53"
 
 # Output and processing options
 OUT_DIR: Optional[str] = None  # None -> auto next to frames folder
@@ -64,8 +65,21 @@ PREDICTION_MODE = "Depthmap and Camera Branch"  # or "Pointmap Branch"
 ORIENTATION_FIX = "pitch_180"  # options: None, "roll_180", "pitch_180", "yaw_180", "xz_swap"
 FPS = 2
 
+# Fixed-camera controls for PNG rendering (applied to all frames)
+# Offsets are scaled by scene diagonal length
+CAMERA_WORLD_OFFSET = np.array([0.0, 0.0, 0.0])   # translate camera in world axes (x,y,z)
+CAMERA_CAMERA_OFFSET = np.array([0.0, 0.00,  0.1])  # translate in camera axes (right, up, forward)
+CAMERA_EULER_OFFSET_DEG = np.array([-15.0, 0.0, 0.0])  # rotations about camera X,Y,Z (deg)
+
+def _natural_key(path: str):
+    name = os.path.basename(path)
+    # Split into digit and non-digit chunks: ['frame_', '12', '.jpg'] -> ['frame_', 12, '.jpg']
+    parts = re.split(r"(\d+)", name)
+    return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+
 def collect_images(path_glob: str, max_frames: Optional[int] = None, step: int = 1) -> List[str]:
-    image_paths = sorted(glob.glob(path_glob))
+    image_paths = sorted(glob.glob(path_glob), key=_natural_key)
     if step > 1:
         image_paths = image_paths[::step]
     if max_frames is not None:
@@ -140,11 +154,18 @@ def export_cumulative_glbs(
         frame_indices.append(total - 1)
     
     num_exports = len(frame_indices)
-    for idx, frame_idx in enumerate(frame_indices):
+    glb_paths: List[str] = []
+    global_min = None
+    global_max = None
+    camera_fov = None
+    camera_transform = None
+
+
+    for idx, frame_idx in enumerate(tqdm(frame_indices, desc="Generating GLBs", unit="scene")):
         # Build cumulative subset: only include frames at indices [0, frame_step, 2*frame_step, ..., frame_idx]
         subset_indices = [i for i in frame_indices[:idx + 1]]
         subset = [image_paths[i] for i in subset_indices]
-        print(f"[{idx+1}/{num_exports}] Running inference on frames {subset_indices} ({len(subset)} frame(s))...")
+        # tqdm.write(f"[{idx+1}/{num_exports}] Running inference on frames {subset_indices} ({len(subset)} frame(s))...")
         preds = run_inference_on_images(model, subset, device)
 
         scene = predictions_to_glb(
@@ -160,27 +181,102 @@ def export_cumulative_glbs(
             orientation_fix=ORIENTATION_FIX,
         )
 
-        glb_path = os.path.join(out_dir, f"{ORIENTATION_FIX}_{prefix}_{frame_idx}.glb")
+        glb_path = os.path.join(out_dir, f"{prefix}_{frame_idx}.glb")
         scene.export(file_obj=glb_path)
 
-        scene.camera.resolution = (1280, 720)
-        png = scene.save_image(resolution=scene.camera.resolution, visible=True)
-        png_path = os.path.join(out_dir, f"{ORIENTATION_FIX}_{prefix}_{frame_idx}.png")
-        with open(png_path, "wb") as f:
-            f.write(png)
+        bounds = scene.bounds
 
-        print(f"Saved: {out_dir} for {ORIENTATION_FIX}_{prefix}_{frame_idx}")
+        if global_min is None:
+            global_min = bounds[0].copy()
+            global_max = bounds[1].copy()
+        else:
+            global_min = np.minimum(global_min, bounds[0])
+            global_max = np.maximum(global_max, bounds[1])
+
+        camera_fov = scene.camera.fov.copy()
+        camera_transform = scene.camera_transform.copy()
+
+        glb_paths.append(glb_path)
+
+        # tqdm.write(f"Saved GLB: {glb_path}")
 
         del preds
         if device == "cuda":
             torch.cuda.empty_cache()
+    if not glb_paths:
+        raise ValueError("No GLB generated")
+
+    resolution = (1280, 720)
+
+    # Build a single fixed camera transform (world->camera) and reuse for all frames
+    base_camera = trimesh.scene.cameras.Camera(fov=camera_fov, resolution=resolution)
+    base_world_to_cam = camera_transform
+
+    # Convert to cam->world to apply intuitive offsets
+    cam_to_world = np.linalg.inv(base_world_to_cam)
+
+    # Scale offsets with scene size
+    scene_diag = float(np.linalg.norm(global_max - global_min)) if (global_max is not None and global_min is not None) else 1.0
+    world_offset = scene_diag * CAMERA_WORLD_OFFSET.astype(np.float64)
+    camera_offset = scene_diag * CAMERA_CAMERA_OFFSET.astype(np.float64)
+
+    # Apply position offsets (world, then camera-relative)
+    cam_to_world[:3, 3] += world_offset
+    cam_to_world[:3, 3] += cam_to_world[:3, :3] @ camera_offset
+
+    # Apply camera-axis Euler rotation offsets (X,Y,Z in degrees)
+    rx, ry, rz = np.deg2rad(CAMERA_EULER_OFFSET_DEG.astype(np.float64))
+    R = np.eye(4)
+    if rx != 0.0:
+        R = R @ trimesh.transformations.rotation_matrix(rx, [1, 0, 0])
+    if ry != 0.0:
+        R = R @ trimesh.transformations.rotation_matrix(ry, [0, 1, 0])
+    if rz != 0.0:
+        R = R @ trimesh.transformations.rotation_matrix(rz, [0, 0, 1])
+    cam_to_world = cam_to_world @ R
+
+    fixed_world_to_cam = np.linalg.inv(cam_to_world)
+
+    for glb_path in glb_paths:
+        scene = trimesh.load(glb_path, force="scene")
+        camera = trimesh.scene.cameras.Camera(fov=camera_fov, resolution=resolution)
+        scene.camera = camera
+        scene.camera_transform = fixed_world_to_cam
+
+        # Add XYZ axes (R,G,B) at the origin to indicate world frame
+        axis_len = float(np.linalg.norm(global_max - global_min)) * 0.1 if (global_max is not None and global_min is not None) else 0.1
+        axis_len = max(axis_len, 1e-3)
+        axis_rad = axis_len * 0.02
+
+        def _add_axis(direction: str, color: tuple):
+            cyl = trimesh.creation.cylinder(radius=axis_rad, height=axis_len, sections=16)
+            if direction == "x":
+                cyl.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2.0, [0, 1, 0]))
+                cyl.apply_translation([axis_len / 2.0, 0.0, 0.0])
+            elif direction == "y":
+                cyl.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2.0, [1, 0, 0]))
+                cyl.apply_translation([0.0, axis_len / 2.0, 0.0])
+            else:  # "z"
+                cyl.apply_translation([0.0, 0.0, axis_len / 2.0])
+            cyl.visual.face_colors[:, :3] = color
+            scene.add_geometry(cyl)
+
+        _add_axis("x", (255, 0, 0))   # X - red
+        _add_axis("y", (0, 255, 0))   # Y - green
+        _add_axis("z", (0, 0, 255))   # Z - blue
+
+
+        png = scene.save_image(resolution=resolution, visible=True)
+        png_path = os.path.splitext(glb_path)[0] + ".png"
+        with open(png_path, "wb") as f:
+            f.write(png)
+
+        print(f"Saved PNG: {png_path}")
 
 def export_vggt_video(input_dir: str, out_dir: str, prefix: str = "wrist_vggt_video", fps: int = 1) -> None:
-    png_paths = sorted(glob.glob(os.path.join(input_dir, "*.png")))
-    print(png_paths)
+    png_paths = sorted(glob.glob(os.path.join(input_dir, "*.png")), key=_natural_key)
     print(f"Found {len(png_paths)} PNG files")
     video_path = os.path.join(out_dir, f"VGGT_{prefix}_{fps}fps.mp4")
-    breakpoint()
     with imageio.get_writer(video_path, format="FFMPEG", fps=fps) as writer:
         for png_path in png_paths:
             image = imageio.imread(png_path)
@@ -212,25 +308,24 @@ def run_vggt_single_episode(model, path_glob: str, full_traj_path: str):
 
     export_vggt_video(input_dir=glb_dir, out_dir=full_traj_path, prefix=PREFIX, fps=FPS)
 
+def test_loading(model):
+    if not DATE or not TIME_FRAME:
+        raise ValueError("Set DIRECT_GLOB or both DATE and TIME_FRAME in the config section.")
+    # path_glob = build_glob_from_date_time(DATE, TIME_FRAME)
+    path_glob = "/mnt/sda/edward/projects/aawr/demo_vids/pair1-longhorizon/success_teleoperation/recordings/frames/hand_camera/*.jpg"
 
+
+    run_vggt_single_episode(model, path_glob, "results/")
 
 if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
     model = load_model(device)
 
-    # if DIRECT_GLOB:
-    #     path_glob = DIRECT_GLOB
-    # else:
-    #     if not DATE or not TIME_FRAME:
-    #         raise ValueError("Set DIRECT_GLOB or both DATE and TIME_FRAME in the config section.")
-    #     path_glob = build_glob_from_date_time(DATE, TIME_FRAME)
-
-    # run_vggt_single_episode(path_glob)
-
-    DATA_DIRS = ["success", "failure"]
+    # test_loading(model)
+    DATA_DIRS = [ "presentation"] 
     # take in command line argument as TRAJ_ROOT
-    TRAJ_ROOT = sys.argv[1]
+    TRAJ_ROOT = "/mnt/sda/edward/projects/aawr/demo_vids/" # sys.argv[1]
 
     for data_dir in DATA_DIRS:
         # traverse the subfolders in traj_dir/data_dirVGGT: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
@@ -240,6 +335,9 @@ if __name__ == "__main__":
                     full_traj_path = os.path.join(TRAJ_ROOT, data_dir, traj_dir_date, sub_traj_dir)
                     if os.path.isdir(full_traj_path):
                         if os.path.exists(os.path.join(full_traj_path, "vggt_done.md")):
+                            continue
+                        if not os.path.exists(os.path.join(full_traj_path, "trajectory.npz")):
+                            print(f"No trajectory.npz found for {full_traj_path}")
                             continue
                         path_glob = os.path.join(full_traj_path, "recordings/frames/hand_camera/*.jpg")
 
